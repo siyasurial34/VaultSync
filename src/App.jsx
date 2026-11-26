@@ -1,6 +1,7 @@
-import { HashRouter, Routes, Route, Navigate } from 'react-router-dom'; //library
-import { ToastProvider } from './components/Toast.jsx';// imports from particular jsx file
-import Protected from './components/Protected.jsx';
+import { HashRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { ToastProvider } from './components/Toast.jsx';
+import { AuthProvider } from './context/AuthContext.jsx';
+import Protected, { RequireRole } from './components/Protected.jsx';
 import Login from './pages/Login.jsx';
 import Dashboard from './pages/Dashboard.jsx';
 import Documents from './pages/Documents.jsx';
@@ -16,19 +17,25 @@ export default function App() {
   return (
     <HashRouter>
       <ToastProvider>
+        <AuthProvider>
         <Routes>
           <Route path="/login" element={<Login />} />
           <Route path="/share/:token" element={<SharePage />} />
-          <Route path="/dashboard" element={<Protected><Dashboard /></Protected>} />
-          <Route path="/documents" element={<Protected><Documents /></Protected>} />
-          <Route path="/requests" element={<Protected><Requests /></Protected>} />
-          <Route path="/announcements" element={<Protected><Announcements /></Protected>} />
-          <Route path="/shared" element={<Protected><Shared /></Protected>} />
-          <Route path="/activity" element={<Protected><Activity /></Protected>} />
-          //admin prop passed to protected comp
-          <Route path="/users" element={<Protected roles={['Admin']}><Users /></Protected>} />
-          <Route path="*" element={<Navigate to="/dashboard" replace />} /> //replace browser history
+          {/* Nested routes: one guarded layout, many pages inside it */}
+          <Route element={<Protected />}>
+            <Route path="/dashboard" element={<Dashboard />} />
+            <Route path="/documents" element={<Documents />} />
+            <Route path="/requests" element={<Requests />} />
+            <Route path="/announcements" element={<Announcements />} />
+            <Route path="/shared" element={<Shared />} />
+            <Route path="/activity" element={<Activity />} />
+            <Route element={<RequireRole roles={['Admin']} />}>
+              <Route path="/users" element={<Users />} />
+            </Route>
+          </Route>
+          <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>
+        </AuthProvider>
       </ToastProvider>
     </HashRouter>
   );

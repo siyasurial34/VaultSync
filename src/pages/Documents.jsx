@@ -1,79 +1,80 @@
 import { useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import * as VS from '../lib/store.js';
-import { useData } from '../lib/hooks.js';
-import { fmtSize, fmtDate, fmtDateTime, typeOf, endOfDay, toDateInput } from '../lib/format.js';
-import { demoDownload, copyText } from '../lib/download.js';
+import { api, ApiError, downloadFile, qs } from '../api/client.js';
+import { useApi, useDebounce } from '../hooks/useApi.js';
+import { fmtSize, fmtDate, fmtDateTime, typeOf, endOfDay, toDateInput, expiryInfo } from '../lib/format.js';
+import { copyText, shareUrl } from '../lib/download.js';
+import { FOLDERS, CATEGORIES, MAX_FILE_SIZE } from '../lib/constants.js';
 import Modal from '../components/Modal.jsx';
+import { Async, Pagination } from '../components/Async.jsx';
 import { TypeBadge } from '../components/Badges.jsx';
 import { useToast } from '../components/Toast.jsx';
 
 /* My Vault: the signed-in person's own private documents.
-   Upload, search/filter, favorites, share links, version history, delete. */
-
-const MAX_SIZE = 10 * 1024 * 1024;   // 10 MB per file (demo rule)
+   Upload (with a progress bar), search / filter / paging, favorites, share links, version history, delete.
+   The list comes from GET /api/documents, which only ever returns the caller's own files. */
 
 /* ---------------- upload ---------------- */
-function UploadModal({ onClose }) {
-  const S = VS.getSession();
+function UploadModal({ onClose, onDone }) {
   const toast = useToast();
   const fileRef = useRef(null);
-  const [folder, setFolder] = useState(VS.FOLDERS[0]);
-  const [category, setCategory] = useState(VS.CATEGORIES[0]);
+  const [folder, setFolder] = useState(FOLDERS[0]);
+  const [category, setCategory] = useState(CATEGORIES[0]);
   const [valid, setValid] = useState('');
   const [tags, setTags] = useState('');
+  const [progress, setProgress] = useState(null);     // null = idle, 0..100 = uploading
+  const [errors, setErrors] = useState({});
 
-  function onSubmit(e) {
+  async function onSubmit(e) {
     e.preventDefault();
-    const files = Array.from(fileRef.current.files || []);
-    if (!files.length) { toast('Choose at least one file', 'error'); return; }
-    const tagList = tags.split(',').map((t) => t.trim()).filter(Boolean);
-    const validTill = valid ? endOfDay(valid) : null;
-    const docs = VS.getDocs();
-    let added = 0, skipped = 0;
+    const chosen = Array.from(fileRef.current.files || []);
+    // Quick checks in the browser; the server repeats them
+    const files = chosen.filter((f) => typeOf(f.name) && f.size <= MAX_FILE_SIZE);
+    if (!chosen.length) { setErrors({ files: 'Choose at least one file' }); return; }
+    if (!files.length) { setErrors({ files: 'Only PDF, DOCX, PNG, JPG up to 10 MB are accepted' }); return; }
 
-    files.forEach((f) => {
-      const type = typeOf(f.name);
-      if (!type || f.size > MAX_SIZE) { skipped += 1; return; }
-      docs.push({
-        id: VS.uid('d'), name: f.name, type: type, size: f.size,
-        folder: folder, category: category, tags: tagList,
-        favorite: false, owner: S.email, ownerName: S.name, org: S.org,
-        uploadedAt: Date.now(), accessCount: 0, currentVersion: 1, validTill: validTill,
-        versions: [{ v: 1, size: f.size, date: Date.now(), by: S.name, note: 'Initial upload' }]
-      });
-      VS.addLog('Upload', f.name + ' → ' + folder);
-      added += 1;
-    });
+    const form = new FormData();
+    files.forEach((f) => form.append('files', f));
+    form.append('folder', folder);
+    form.append('category', category);
+    form.append('tags', tags);
+    if (valid) form.append('validTill', endOfDay(valid));
 
-    VS.saveDocs(docs);
-    if (added) {
-      toast(added + ' file(s) uploaded' + (skipped ? ', ' + skipped + ' skipped (type/size)' : ''));
-      onClose();
-    } else {
-      toast('No files uploaded: only PDF, DOCX, PNG, JPG up to 10 MB', 'error');
+    setErrors({});
+    setProgress(0);
+    try {
+      const res = await api.upload('/documents', form, setProgress);
+      const skipped = chosen.length - files.length + res.skipped.length;
+      toast(res.created.length + ' file(s) uploaded' + (skipped ? ', ' + skipped + ' skipped (type/size)' : ''));
+      onDone();
+    } catch (err) {
+      setProgress(null);
+      if (err instanceof ApiError && err.fields) setErrors(err.fields);
+      else toast(err.message, 'error');
     }
   }
 
+  const uploading = progress !== null;
   return (
-    <Modal title="Upload documents" onClose={onClose}>
+    <Modal title="Upload documents" onClose={uploading ? () => {} : onClose}>
       <form onSubmit={onSubmit}>
         <div className="field">
           <label htmlFor="upFiles">Files (PDF, DOCX, PNG, JPG - up to 10 MB each)</label>
-          <input type="file" id="upFiles" ref={fileRef} multiple accept=".pdf,.docx,.png,.jpg,.jpeg" />
+          <input type="file" id="upFiles" ref={fileRef} multiple accept=".pdf,.docx,.png,.jpg,.jpeg" disabled={uploading} />
           <div className="hint">Select several files to bulk upload.</div>
+          {errors.files && <div className="field-error">{errors.files}</div>}
         </div>
         <div className="row">
           <div className="field">
             <label htmlFor="upFolder">Folder</label>
             <select id="upFolder" value={folder} onChange={(e) => setFolder(e.target.value)}>
-              {VS.FOLDERS.map((f) => <option key={f}>{f}</option>)}
+              {FOLDERS.map((f) => <option key={f}>{f}</option>)}
             </select>
           </div>
           <div className="field">
             <label htmlFor="upCategory">Category</label>
             <select id="upCategory" value={category} onChange={(e) => setCategory(e.target.value)}>
-              {VS.CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+              {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
             </select>
           </div>
         </div>
@@ -81,14 +82,21 @@ function UploadModal({ onClose }) {
           <label htmlFor="upValid">Valid till (optional)</label>
           <input type="date" id="upValid" value={valid} onChange={(e) => setValid(e.target.value)} />
           <div className="hint">For IDs, certificates, etc. You will get expiry warnings on your dashboard.</div>
+          {errors.validTill && <div className="field-error">{errors.validTill}</div>}
         </div>
         <div className="field">
           <label htmlFor="upTags">Tags</label>
           <input type="text" id="upTags" placeholder="e.g. result, semester (comma separated)" value={tags} onChange={(e) => setTags(e.target.value)} />
         </div>
+        {uploading && (
+          <div className="field">
+            <div className="bar"><div style={{ width: progress + '%' }} /></div>
+            <div className="hint">{progress < 100 ? 'Uploading... ' + progress + '%' : 'Saving...'}</div>
+          </div>
+        )}
         <div className="modal-foot">
-          <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn btn-primary">Upload</button>
+          <button type="button" className="btn" onClick={onClose} disabled={uploading}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={uploading}>{uploading ? 'Uploading...' : 'Upload'}</button>
         </div>
       </form>
     </Modal>
@@ -96,37 +104,33 @@ function UploadModal({ onClose }) {
 }
 
 /* ---------------- share ---------------- */
-function ShareModal({ docId, onClose }) {
-  const S = VS.getSession();
+function ShareModal({ doc, onClose }) {
   const toast = useToast();
-  const doc = VS.getDocs().find((d) => d.id === docId);
   const [type, setType] = useState('Public');
   const [perm, setPerm] = useState('download');
   const [expiry, setExpiry] = useState(toDateInput(Date.now() + 7 * 86400000));
   const [max, setMax] = useState(5);
   const [pass, setPass] = useState('');
   const [link, setLink] = useState('');
+  const [busy, setBusy] = useState(false);
 
-  if (!doc) return null;
-
-  function onSubmit(e) {
+  async function onSubmit(e) {
     e.preventDefault();
     const maxN = parseInt(max, 10);
     if (!expiry) { toast('Pick an expiry date', 'error'); return; }
     if (!(maxN >= 1)) { toast('Download limit must be at least 1', 'error'); return; }
-    const item = {
-      id: VS.uid('l'), token: VS.makeToken(), docId: doc.id, docName: doc.name,
-      type: type, permission: perm,
-      password: pass.trim(),            // plain text in demo; hashed on the backend later
-      expiry: endOfDay(expiry),
-      maxDownloads: maxN, downloads: 0, createdBy: S.email, createdAt: Date.now(), active: true
-    };
-    const links = VS.getLinks();
-    links.push(item);
-    VS.saveLinks(links);
-    VS.addLog('Share', 'Created ' + type.toLowerCase() + ' link for ' + doc.name);
-    setLink(VS.shareUrl(item.token));
-    toast('Share link created');
+    setBusy(true);
+    try {
+      const res = await api.post('/links', {
+        docId: doc.id, type, permission: perm, expiry: endOfDay(expiry), maxDownloads: maxN, password: pass.trim()
+      });
+      setLink(shareUrl(res.link.token));
+      toast('Share link created');
+    } catch (err) {
+      toast((err.fields && Object.values(err.fields)[0]) || err.message, 'error');
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -162,10 +166,11 @@ function ShareModal({ docId, onClose }) {
         <div className="field">
           <label htmlFor="shPass">Password (optional)</label>
           <input type="text" id="shPass" placeholder="Leave empty for no password" value={pass} onChange={(e) => setPass(e.target.value)} />
+          <div className="hint">Stored only as a hash on the server.</div>
         </div>
         <div className="modal-foot">
           <button type="button" className="btn" onClick={onClose}>Close</button>
-          <button type="submit" className="btn btn-primary">Create link</button>
+          <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Creating...' : 'Create link'}</button>
         </div>
       </form>
       {link && (
@@ -182,47 +187,50 @@ function ShareModal({ docId, onClose }) {
 }
 
 /* ---------------- versions ---------------- */
-function VersionModal({ docId, onClose }) {
-  useData();
-  const S = VS.getSession();
+function VersionModal({ doc: initial, onClose, onChanged }) {
   const toast = useToast();
   const fileRef = useRef(null);
-  const doc = VS.getDocs().find((d) => d.id === docId);
+  const [doc, setDoc] = useState(initial);            // updated from every server answer
   const [note, setNote] = useState('');
+  const [progress, setProgress] = useState(null);
   const [cmp, setCmp] = useState({ a: null, b: null, shown: false });
 
-  if (!doc) return null;
   const versions = doc.versions.slice().sort((a, b) => b.v - a.v);
   const cmpA = cmp.a !== null ? cmp.a : versions[versions.length - 1].v;    // default: oldest vs newest
   const cmpB = cmp.b !== null ? cmp.b : versions[0].v;
 
-  function restore(v) {
-    const docs = VS.getDocs();
-    const d = docs.find((x) => x.id === docId);
-    const target = d.versions.find((x) => x.v === v);
-    d.currentVersion = v;
-    d.size = target.size;
-    VS.saveDocs(docs);
-    VS.addLog('Restore Version', d.name + ' → v' + v);
-    toast('Restored to v' + v);
+  async function restore(v) {
+    try {
+      const res = await api.post('/documents/' + doc.id + '/restore', { version: v });
+      setDoc(res.document);
+      onChanged();
+      toast('Restored to v' + v);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   }
 
-  function uploadVersion() {
+  async function uploadVersion() {
     const f = fileRef.current.files[0];
     if (!f) { toast('Choose a file first', 'error'); return; }
-    const docs = VS.getDocs();
-    const d = docs.find((x) => x.id === docId);
-    if (typeOf(f.name) !== d.type) { toast('New version must be the same file type (' + d.type.toUpperCase() + ')', 'error'); return; }
-    if (f.size > MAX_SIZE) { toast('File is larger than 10 MB', 'error'); return; }
-    const next = Math.max.apply(null, d.versions.map((x) => x.v)) + 1;
-    d.versions.push({ v: next, size: f.size, date: Date.now(), by: S.name, note: note.trim() || 'Updated file' });
-    d.currentVersion = next;
-    d.size = f.size;
-    VS.saveDocs(docs);
-    VS.addLog('New Version', d.name + ' → v' + next);
-    toast('Version v' + next + ' uploaded');
-    fileRef.current.value = '';
-    setNote('');
+    if (typeOf(f.name) !== doc.type) { toast('New version must be the same file type (' + doc.type.toUpperCase() + ')', 'error'); return; }
+    if (f.size > MAX_FILE_SIZE) { toast('File is larger than 10 MB', 'error'); return; }
+    const form = new FormData();
+    form.append('file', f);
+    form.append('note', note);
+    setProgress(0);
+    try {
+      const res = await api.upload('/documents/' + doc.id + '/versions', form, setProgress);
+      setDoc(res.document);
+      onChanged();
+      toast('Version v' + res.document.currentVersion + ' uploaded');
+      fileRef.current.value = '';
+      setNote('');
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      setProgress(null);
+    }
   }
 
   const a = doc.versions.find((x) => x.v === Number(cmpA));
@@ -261,7 +269,10 @@ function VersionModal({ docId, onClose }) {
               <tr key={v.v}>
                 <td><strong>v{v.v}</strong> {v.v === doc.currentVersion && <span className="badge b-ok">Current</span>}</td>
                 <td>{fmtDateTime(v.date)}</td><td>{v.by}</td><td>{fmtSize(v.size)}</td><td>{v.note || ''}</td>
-                <td>{v.v !== doc.currentVersion && <button type="button" className="btn btn-sm" onClick={() => restore(v.v)}>Restore</button>}</td>
+                <td className="actions">
+                  <button type="button" className="btn btn-sm" onClick={() => downloadFile('/documents/' + doc.id + '/download' + qs({ version: v.v })).catch((e) => toast(e.message, 'error'))}>Download</button>
+                  {v.v !== doc.currentVersion && <button type="button" className="btn btn-sm" onClick={() => restore(v.v)}>Restore</button>}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -273,7 +284,8 @@ function VersionModal({ docId, onClose }) {
         <div className="field"><input type="file" ref={fileRef} accept=".pdf,.docx,.png,.jpg,.jpeg" /></div>
         <div className="field"><input type="text" placeholder="What changed? (optional)" value={note} onChange={(e) => setNote(e.target.value)} /></div>
       </div>
-      <button type="button" className="btn btn-primary" onClick={uploadVersion}>Upload new version</button>
+      {progress !== null && <div className="bar" style={{ marginBottom: 10 }}><div style={{ width: progress + '%' }} /></div>}
+      <button type="button" className="btn btn-primary" onClick={uploadVersion} disabled={progress !== null}>Upload new version</button>
 
       <h2 style={{ fontSize: 15, margin: '22px 0 10px' }}>Compare versions</h2>
       <div className="toolbar">
@@ -293,63 +305,44 @@ function VersionModal({ docId, onClose }) {
 
 /* ---------------- page ---------------- */
 export default function Documents() {
-  useData();
   const toast = useToast();
   const [params] = useSearchParams();
   const [filters, setFilters] = useState({ q: '', type: '', category: '', folder: 'All', fav: false });
+  const [page, setPage] = useState(1);
   const [uploadOpen, setUploadOpen] = useState(params.get('upload') === '1');
-  const [shareId, setShareId] = useState(null);
-  const [versionId, setVersionId] = useState(null);
-  const S = VS.getSession();
-  const setF = (k, v) => setFilters((f) => ({ ...f, [k]: v }));
+  const [shareDoc, setShareDoc] = useState(null);
+  const [versionDoc, setVersionDoc] = useState(null);
+  const setF = (k, v) => { setFilters((f) => ({ ...f, [k]: v })); setPage(1); };
 
-  const q = filters.q.trim().toLowerCase();
-  const list = VS.visibleDocs().filter((d) => {
-    if (q && d.name.toLowerCase().indexOf(q) === -1 && !d.tags.some((t) => t.toLowerCase().indexOf(q) !== -1)) return false;
-    if (filters.type && d.type !== filters.type) return false;
-    if (filters.category && d.category !== filters.category) return false;
-    if (filters.folder !== 'All' && d.folder !== filters.folder) return false;
-    if (filters.fav && !d.favorite) return false;
-    return true;
-  }).sort((a, b) => b.uploadedAt - a.uploadedAt);
+  const q = useDebounce(filters.q.trim(), 300);        // wait until the person stops typing before asking the server
+  const state = useApi(() => api.get('/documents' + qs({
+    q, type: filters.type, category: filters.category, folder: filters.folder === 'All' ? '' : filters.folder,
+    favorite: filters.fav ? 'true' : '', page, limit: 8
+  })), [q, filters.type, filters.category, filters.folder, filters.fav, page]);
 
-  function toggleFavorite(id) {
-    const docs = VS.getDocs();
-    const d = docs.find((x) => x.id === id);
-    d.favorite = !d.favorite;
-    VS.saveDocs(docs);
+  async function toggleFavorite(d) {
+    try { await api.patch('/documents/' + d.id, { favorite: !d.favorite }); state.reload(); } catch (err) { toast(err.message, 'error'); }
   }
 
-  function download(id) {
-    const docs = VS.getDocs();
-    const d = docs.find((x) => x.id === id);
-    d.accessCount += 1;
-    VS.saveDocs(docs);
-    VS.addLog('Download', d.name + ' (v' + d.currentVersion + ')');
-    demoDownload(d.name, 'Version: ' + d.currentVersion);
-    toast('Download started (demo file)');
-  }
-
-  function remove(id) {
-    const d = VS.getDocs().find((x) => x.id === id);
-    if (!d) return;
-    if (VS.getSubs().some((s) => s.docId === id && s.status === 'Approved')) {
-      toast('This document is part of an approved submission and cannot be deleted', 'error');
-      return;
+  async function download(d) {
+    try {
+      await downloadFile('/documents/' + d.id + '/download');
+      toast('Download started');
+      state.reload();
+    } catch (err) {
+      toast(err.message, 'error');
     }
+  }
+
+  async function remove(d) {
     if (!window.confirm('Delete "' + d.name + '", revoke its share links and withdraw any pending submission?')) return;
-    const subs = VS.getSubs();
-    subs.forEach((s) => {
-      if (s.docId === id && s.status === 'Pending') {
-        s.status = 'Withdrawn';
-        s.history.push({ status: 'Withdrawn', by: S.name, at: Date.now(), remark: 'Document deleted' });
-      }
-    });
-    VS.saveSubs(subs);
-    VS.saveDocs(VS.getDocs().filter((x) => x.id !== id));
-    VS.saveLinks(VS.getLinks().map((l) => (l.docId === id ? Object.assign({}, l, { active: false }) : l)));
-    VS.addLog('Delete', d.name);
-    toast('Document deleted');
+    try {
+      await api.delete('/documents/' + d.id);
+      toast('Document deleted');
+      state.reload();
+    } catch (err) {
+      toast(err.message, 'error');      // e.g. 409: part of an approved submission
+    }
   }
 
   return (
@@ -369,55 +362,60 @@ export default function Documents() {
         </select>
         <select value={filters.category} onChange={(e) => setF('category', e.target.value)}>
           <option value="">All categories</option>
-          {VS.CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+          {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
         </select>
         <button type="button" className={'chip ' + (filters.fav ? 'on' : '')} onClick={() => setF('fav', !filters.fav)}>★ Favorites</button>
         <button type="button" className="btn btn-primary" onClick={() => setUploadOpen(true)}>+ Upload</button>
       </div>
 
       <div className="chips">
-        {['All'].concat(VS.FOLDERS).map((n) => (
+        {['All'].concat(FOLDERS).map((n) => (
           <span key={n} className={'chip ' + (filters.folder === n ? 'on' : '')} onClick={() => setF('folder', n)}>{n}</span>
         ))}
       </div>
 
-      <div className="card">
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr><th></th><th>Name</th><th>Type</th><th>Category</th><th>Tags</th><th>Size</th><th>Uploaded</th><th>Valid till</th><th>Actions</th></tr>
-            </thead>
-            <tbody>
-              {list.map((d) => {
-                const exp = VS.expiryInfo(d);
-                return (
-                  <tr key={d.id}>
-                    <td><button type="button" className={'star ' + (d.favorite ? 'on' : '')} title="Favorite" onClick={() => toggleFavorite(d.id)}>★</button></td>
-                    <td><div className="fname">{d.name}</div><div className="muted small">v{d.currentVersion} · {d.folder}</div></td>
-                    <td><TypeBadge type={d.type} /></td>
-                    <td>{d.category}</td>
-                    <td>{d.tags.map((t) => <span key={t} className="tag">{t}</span>)}</td>
-                    <td>{fmtSize(d.size)}</td>
-                    <td>{fmtDate(d.uploadedAt)}</td>
-                    <td>{exp ? <span className={'badge ' + exp.cls}>{exp.text}</span> : <span className="muted">-</span>}</td>
-                    <td className="actions">
-                      <button type="button" className="btn btn-sm" onClick={() => setShareId(d.id)}>Share</button>
-                      <button type="button" className="btn btn-sm" onClick={() => setVersionId(d.id)}>Versions</button>
-                      <button type="button" className="btn btn-sm" onClick={() => download(d.id)}>Download</button>
-                      <button type="button" className="btn btn-sm btn-danger" onClick={() => remove(d.id)}>Delete</button>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {!list.length && <div className="empty">No documents match your search.</div>}
-      </div>
+      <Async state={state}>
+        {(data) => (
+          <div className={'card' + (state.loading ? ' is-loading' : '')}>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th></th><th>Name</th><th>Type</th><th>Category</th><th>Tags</th><th>Size</th><th>Uploaded</th><th>Valid till</th><th>Actions</th></tr>
+                </thead>
+                <tbody>
+                  {data.items.map((d) => {
+                    const exp = expiryInfo(d);
+                    return (
+                      <tr key={d.id}>
+                        <td><button type="button" className={'star ' + (d.favorite ? 'on' : '')} title="Favorite" onClick={() => toggleFavorite(d)}>★</button></td>
+                        <td><div className="fname">{d.name}</div><div className="muted small">v{d.currentVersion} · {d.folder}</div></td>
+                        <td><TypeBadge type={d.type} /></td>
+                        <td>{d.category}</td>
+                        <td>{d.tags.map((t) => <span key={t} className="tag">{t}</span>)}</td>
+                        <td>{fmtSize(d.size)}</td>
+                        <td>{fmtDate(d.uploadedAt)}</td>
+                        <td>{exp ? <span className={'badge ' + exp.cls}>{exp.text}</span> : <span className="muted">-</span>}</td>
+                        <td className="actions">
+                          <button type="button" className="btn btn-sm" onClick={() => setShareDoc(d)}>Share</button>
+                          <button type="button" className="btn btn-sm" onClick={() => setVersionDoc(d)}>Versions</button>
+                          <button type="button" className="btn btn-sm" onClick={() => download(d)}>Download</button>
+                          <button type="button" className="btn btn-sm btn-danger" onClick={() => remove(d)}>Delete</button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {!data.items.length && <div className="empty">No documents match your search.</div>}
+            <Pagination page={data.page} pages={data.pages} total={data.total} onPage={setPage} />
+          </div>
+        )}
+      </Async>
 
-      {uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} />}
-      {shareId && <ShareModal docId={shareId} onClose={() => setShareId(null)} />}
-      {versionId && <VersionModal docId={versionId} onClose={() => setVersionId(null)} />}
+      {uploadOpen && <UploadModal onClose={() => setUploadOpen(false)} onDone={() => { setUploadOpen(false); state.reload(); }} />}
+      {shareDoc && <ShareModal doc={shareDoc} onClose={() => setShareDoc(null)} />}
+      {versionDoc && <VersionModal doc={versionDoc} onClose={() => setVersionDoc(null)} onChanged={state.reload} />}
     </>
   );
 }

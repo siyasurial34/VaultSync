@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
-import * as VS from '../lib/store.js';
-import { useData, useBodyClass, useTitle } from '../lib/hooks.js';
+import { useAuth } from '../context/AuthContext.jsx';
+import { useBodyClass, useTitle } from '../lib/hooks.js';
 import { useToast } from '../components/Toast.jsx';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -11,49 +11,62 @@ const DEMOS = [
   { label: 'User', email: 'user@vaultsync.com', pass: 'user123' }
 ];
 
+/* Login and Register. Form validation runs in the browser first (instant feedback) and the server validates
+   again (the server is the one that can be trusted). */
 export default function Login() {
-  useData();
   useBodyClass('auth');
   useTitle('VaultSync - Login');
+  const { user, ready, login, register } = useAuth();
   const navigate = useNavigate();
   const toast = useToast();
 
   const [tab, setTab] = useState('login');
+  const [busy, setBusy] = useState(false);
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPass, setLoginPass] = useState('');
   const [loginMsg, setLoginMsg] = useState('');
   const [reg, setReg] = useState({ name: '', email: '', org: '', pass: '' });
   const [regMsg, setRegMsg] = useState('');
 
-  if (VS.getSession()) return <Navigate to="/dashboard" replace />;
+  if (ready && user) return <Navigate to="/dashboard" replace />;
 
-  function onLogin(e) {
+  async function onLogin(e) {
     e.preventDefault();
     if (!EMAIL_RE.test(loginEmail.trim()) || !loginPass) { setLoginMsg('Enter a valid email and password.'); return; }
-    if (!VS.login(loginEmail.trim(), loginPass)) { setLoginMsg('Invalid email or password.'); return; }
-    navigate('/dashboard', { replace: true });
+    setBusy(true);
+    setLoginMsg('');
+    try {
+      await login(loginEmail.trim(), loginPass);
+      navigate('/dashboard', { replace: true });
+    } catch (err) {
+      setLoginMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
   }
 
-  // New accounts always get the "User" role
-  function onRegister(e) {
+  // New accounts always get the "User" role (the server enforces this)
+  async function onRegister(e) {
     e.preventDefault();
     const name = reg.name.trim();
     const email = reg.email.trim().toLowerCase();
-    const org = reg.org.trim() || 'Demo University';
     if (name.length < 2) { setRegMsg('Please enter your name.'); return; }
     if (!EMAIL_RE.test(email)) { setRegMsg('Enter a valid email address.'); return; }
     if (reg.pass.length < 6) { setRegMsg('Password must be at least 6 characters.'); return; }
-    const users = VS.getUsers();
-    if (users.some((u) => u.email.toLowerCase() === email)) { setRegMsg('An account with this email already exists.'); return; }
-    users.push({ id: VS.uid('u'), name: name, email: email, password: reg.pass, role: 'User', org: org });
-    VS.saveUsers(users);
-    VS.addLog('Register', 'New account created', email, 'org');
-    setReg({ name: '', email: '', org: '', pass: '' });
+    setBusy(true);
     setRegMsg('');
-    setLoginEmail(email);
-    setLoginPass('');
-    setTab('login');
-    toast('Account created. Please log in.');
+    try {
+      await register({ name, email, org: reg.org.trim(), password: reg.pass });
+      setReg({ name: '', email: '', org: '', pass: '' });
+      setLoginEmail(email);
+      setLoginPass('');
+      setTab('login');
+      toast('Account created. Please log in.');
+    } catch (err) {
+      setRegMsg((err.fields && Object.values(err.fields)[0]) || err.message);
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
@@ -87,12 +100,11 @@ export default function Login() {
               <input type="password" id="loginPass" placeholder="Your password" autoComplete="current-password"
                 value={loginPass} onChange={(e) => setLoginPass(e.target.value)} />
             </div>
-            <button className="btn btn-primary" style={{ width: '100%' }} type="submit">Login</button>
+            <button className="btn btn-primary" style={{ width: '100%' }} type="submit" disabled={busy}>{busy ? 'Signing in...' : 'Login'}</button>
             <div className="error-text">{loginMsg}</div>
 
             <div className="demo-box">
               <div className="muted small">Demo accounts (click to fill):</div>
-              <br></br>
               {DEMOS.map((d) => (
                 <span key={d.label} className="chip" onClick={() => { setLoginEmail(d.email); setLoginPass(d.pass); }}>{d.label}</span>
               ))}
@@ -121,7 +133,7 @@ export default function Login() {
               <input type="password" id="regPass" placeholder="At least 6 characters" autoComplete="new-password"
                 value={reg.pass} onChange={(e) => setReg({ ...reg, pass: e.target.value })} />
             </div>
-            <button className="btn btn-primary" style={{ width: '100%' }} type="submit">Create account</button>
+            <button className="btn btn-primary" style={{ width: '100%' }} type="submit" disabled={busy}>{busy ? 'Creating...' : 'Create account'}</button>
             <div className="error-text">{regMsg}</div>
           </form>
         )}

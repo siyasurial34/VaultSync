@@ -1,84 +1,84 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link as RouterLink, useParams } from 'react-router-dom';
-import * as VS from '../lib/store.js';
-import { useData, useBodyClass, useTitle } from '../lib/hooks.js';
+import { api, downloadFile } from '../api/client.js';
+import { useBodyClass, useTitle } from '../lib/hooks.js';
 import { fmtDate, fmtSize } from '../lib/format.js';
-import { demoDownload } from '../lib/download.js';
+import { Loading } from '../components/Async.jsx';
 import { useToast } from '../components/Toast.jsx';
 
 /* Public page opened from a share link (#/share/TOKEN).
-   Validates the link (exists, active, not expired, limit, private, password) before showing the document.
-   On the real system all of these checks run on the server.
-   Every event is logged against the document OWNER so they can see who accessed their file. */
+   Every check (exists, active, not expired, download limit, private, password) is done by the SERVER,
+   which also records each outcome in the document OWNER's activity trail. This page only shows the result. */
 
 const BLOCKED_MSG = {
-  expired: 'This link has expired.',
-  exhausted: 'The download limit for this link has been reached.',
-  revoked: 'This link was revoked by its owner.'
+  LINK_EXPIRED: 'This link has expired.',
+  LINK_EXHAUSTED: 'The download limit for this link has been reached.',
+  LINK_REVOKED: 'This link was revoked by its owner.'
 };
 
 export default function SharePage() {
-  useData();
   useBodyClass('share');
   useTitle('VaultSync - Shared Document');
   const { token } = useParams();
   const toast = useToast();
-  const session = VS.getSession();
-  const who = session ? session.email : 'Guest';
-  const [unlocked, setUnlocked] = useState(false);
-  const [opened, setOpened] = useState(false);     // stay on the document view after the last download is used
+  // view: loading | notfound | blocked | private | nodoc | error | password | doc
+  const [view, setView] = useState({ name: 'loading' });
+  const [info, setInfo] = useState(null);          // document details once unlocked
   const [pw, setPw] = useState('');
   const [pwMsg, setPwMsg] = useState('');
-  const logged = useRef(new Set());
+  const [busy, setBusy] = useState(false);
+  const started = useRef(null);                    // token already asked about (React StrictMode runs effects twice in development)
 
-  const link = VS.getLinks().find((l) => l.token === token);
-  const doc = link ? VS.getDocs().find((d) => d.id === link.docId) : null;
-
-  // Work out which screen to show
-  let view;
-  if (!link) view = { name: 'notfound' };
-  else if (opened && doc) view = { name: 'doc' };
-  else {
-    const status = VS.linkStatus(link);
-    if (status !== 'active') view = { name: 'blocked', status: status };
-    else if (link.type === 'Private' && !session) view = { name: 'private' };
-    else if (link.password && !unlocked) view = { name: 'password' };
-    else if (!doc) view = { name: 'nodoc' };
-    else view = { name: 'doc' };
+  function showError(err) {
+    if (err.code === 'NOT_FOUND') setView({ name: 'notfound' });
+    else if (err.code && err.code.indexOf('LINK_') === 0) setView({ name: 'blocked', code: err.code });
+    else if (err.code === 'LOGIN_REQUIRED') setView({ name: 'private' });
+    else if (err.code === 'NO_DOC') setView({ name: 'nodoc' });
+    else setView({ name: 'error', message: err.message });
   }
 
-  // Record each outcome once per page visit (the ref also guards against React StrictMode's double effect)
+  async function open(password) {
+    const details = await api.post('/share/' + token + '/open', { password });
+    setInfo(details);
+    setView({ name: 'doc' });
+  }
+
   useEffect(() => {
-    if (!link) return;
-    const key = view.name + (view.status || '');
-    if (logged.current.has(key)) return;
-    logged.current.add(key);
-    const log = (action, detail) => VS.addLog(action, detail, who, 'personal', link.createdBy);
-    if (view.name === 'blocked') log('Failed Access', 'Blocked (' + view.status + '): ' + link.docName);
-    else if (view.name === 'private') log('Failed Access', 'Private link opened without login: ' + link.docName);
-    else if (view.name === 'doc') { setOpened(true); log('Share Access', 'Opened ' + link.docName); }
-  });
+    if (started.current === token) return;           // ask the server once per link, but again when the link in the URL changes
+    started.current = token;
+    setView({ name: 'loading' });
+    setInfo(null);
+    setPw('');
+    setPwMsg('');
+    api.get('/share/' + token)
+      .then((meta) => (meta.requiresPassword ? setView({ name: 'password' }) : open('')))
+      .catch(showError);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
 
-  function onUnlock(e) {
+  async function onUnlock(e) {
     e.preventDefault();
-    if (pw === link.password) { setUnlocked(true); setPwMsg(''); return; }
-    VS.addLog('Failed Access', 'Wrong password for ' + link.docName, who, 'personal', link.createdBy);
-    setPwMsg('Incorrect password.');
+    setBusy(true);
+    try {
+      await open(pw);
+      setPwMsg('');
+    } catch (err) {
+      if (err.code === 'WRONG_PASSWORD') setPwMsg('Incorrect password.');
+      else showError(err);
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function onDownload() {
-    const links = VS.getLinks();
-    const l = links.find((x) => x.id === link.id);
-    if (VS.linkStatus(l) !== 'active') { setOpened(false); toast('This link is no longer available', 'error'); return; }  // re-check before every download
-    l.downloads += 1;
-    VS.saveLinks(links);
-    const docs = VS.getDocs();
-    const d = docs.find((x) => x.id === l.docId);
-    d.accessCount += 1;
-    VS.saveDocs(docs);
-    VS.addLog('Share Download', d.name + ' via link', who, 'personal', l.createdBy);
-    demoDownload(d.name);
-    toast('Download started (demo file)');
+  async function onDownload() {
+    try {
+      await downloadFile('/share/' + token + '/download', { method: 'POST', body: { password: pw } });   // the server re-checks everything
+      setInfo((i) => ({ ...i, downloads: i.downloads + 1 }));
+      toast('Download started');
+    } catch (err) {
+      if (err.code && err.code.indexOf('LINK_') === 0) { toast('This link is no longer available', 'error'); setView({ name: 'blocked', code: err.code }); }
+      else toast(err.message, 'error');
+    }
   }
 
   function problem(icon, title, msg) {
@@ -86,9 +86,11 @@ export default function SharePage() {
   }
 
   let body;
-  if (view.name === 'notfound') body = problem('⚠', 'Link not found', 'This link does not exist or has been removed.');
-  else if (view.name === 'blocked') body = problem('⛔', 'Link unavailable', BLOCKED_MSG[view.status]);
+  if (view.name === 'loading') body = <Loading />;
+  else if (view.name === 'notfound') body = problem('⚠', 'Link not found', 'This link does not exist or has been removed.');
+  else if (view.name === 'blocked') body = problem('⛔', 'Link unavailable', BLOCKED_MSG[view.code] || 'This link is no longer available.');
   else if (view.name === 'nodoc') body = problem('⚠', 'Document unavailable', 'The shared document no longer exists.');
+  else if (view.name === 'error') body = problem('⚠', 'Something went wrong', view.message);
   else if (view.name === 'private') {
     body = (
       <>
@@ -105,20 +107,20 @@ export default function SharePage() {
         <form onSubmit={onUnlock} style={{ marginTop: 14 }}>
           <input type="password" placeholder="Password" autoComplete="off" value={pw} onChange={(e) => setPw(e.target.value)} />
           <div className="error-text">{pwMsg}</div>
-          <button className="btn btn-primary" style={{ width: '100%', marginTop: 6 }} type="submit">Unlock</button>
+          <button className="btn btn-primary" style={{ width: '100%', marginTop: 6 }} type="submit" disabled={busy}>{busy ? 'Checking...' : 'Unlock'}</button>
         </form>
       </>
     );
   } else {
-    const canDownload = link.permission === 'download';
+    const canDownload = info.permission === 'download';
     body = (
       <>
-        <div className="big-icon">📄</div><h2>{doc.name}</h2>
-        <p className="muted">Shared by {doc.ownerName}</p>
+        <div className="big-icon">📄</div><h2>{info.name}</h2>
+        <p className="muted">Shared by {info.ownerName}</p>
         <div className="share-meta">
-          <div><span className="muted">Size</span><span>{fmtSize(doc.size)}</span></div>
-          <div><span className="muted">Link expires</span><span>{fmtDate(link.expiry)}</span></div>
-          <div><span className="muted">Downloads left</span><span>{Math.max(0, link.maxDownloads - link.downloads)} of {link.maxDownloads}</span></div>
+          <div><span className="muted">Size</span><span>{fmtSize(info.size)}</span></div>
+          <div><span className="muted">Link expires</span><span>{fmtDate(info.expiry)}</span></div>
+          <div><span className="muted">Downloads left</span><span>{Math.max(0, info.maxDownloads - info.downloads)} of {info.maxDownloads}</span></div>
           <div><span className="muted">Permission</span><span>{canDownload ? 'View + download' : 'View only'}</span></div>
         </div>
         {canDownload

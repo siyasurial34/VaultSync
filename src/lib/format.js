@@ -38,3 +38,12 @@ export function toDateInput(ts) {
   const pad = (n) => String(n).padStart(2, '0');
   return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
 }
+
+// Validity of a document (e.g. ID card, certificate): returns null if it has none
+export function expiryInfo(d) {
+  if (!d.validTill) return null;
+  const n = daysUntil(d.validTill);
+  if (n < 0) return { text: 'Expired', cls: 'b-bad', days: n };
+  if (n <= 30) return { text: 'Expires in ' + n + 'd', cls: 'b-warn', days: n };
+  return { text: fmtDate(d.validTill), cls: '', days: n };
+}

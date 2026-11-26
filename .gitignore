@@ -1,3 +1,9 @@
-node_modules
-dist
+node_modules/
+.env
+.env.*
+!.env.example
+server/uploads/
+dist/
+coverage/
 *.log
+.DS_Store

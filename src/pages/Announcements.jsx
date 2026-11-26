@@ -1,18 +1,23 @@
 import { useState } from 'react';
-import * as VS from '../lib/store.js';
-import { useData } from '../lib/hooks.js';
-import { toDateInput } from '../lib/format.js';
+import { api, ApiError, qs } from '../api/client.js';
+import { useApi } from '../hooks/useApi.js';
+import { useAuth } from '../context/AuthContext.jsx';
+import { endOfDay, toDateInput } from '../lib/format.js';
+import { Async, Pagination } from '../components/Async.jsx';
 import Modal from '../components/Modal.jsx';
 import AnnouncementItem from '../components/AnnouncementItem.jsx';
 import { useToast } from '../components/Toast.jsx';
 
 /* Announcements board.
    Everyone logged in can read. Only Admin sees the create / edit / delete controls and the expired ones.
-   The store enforces the same rule, so these buttons are a convenience, not the security. */
+   The SERVER enforces the same rule (401 / 403 / 404 / 400), so these buttons are a convenience, not the security. */
 
-function AnnouncementForm({ editing, onClose }) {
+const LIMITS = { titleMax: 100, messageMax: 1000 };
+
+function AnnouncementForm({ editing, onClose, onSaved }) {
   const toast = useToast();
-  const L = VS.ANNOUNCEMENT_LIMITS;
+  const L = LIMITS;
+  const [busy, setBusy] = useState(false);
   const [form, setForm] = useState({
     title: editing ? editing.title : '',
     message: editing ? editing.message : '',
@@ -22,20 +27,22 @@ function AnnouncementForm({ editing, onClose }) {
   const [errors, setErrors] = useState({});
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
-  function onSubmit(e) {
+  async function onSubmit(e) {
     e.preventDefault();
+    setBusy(true);
+    setErrors({});
+    // The browser's date (end of that day) is sent as a timestamp, so time zones cannot shift the expiry
+    const payload = { title: form.title, message: form.message, important: form.important, expiresAt: form.expiresAt ? endOfDay(form.expiresAt) : null };
     try {
-      if (editing) VS.updateAnnouncement(editing.id, form);
-      else VS.createAnnouncement(form);
+      if (editing) await api.put('/announcements/' + editing.id, payload);
+      else await api.post('/announcements', payload);
       toast(editing ? 'Announcement updated' : 'Announcement published');
-      onClose();
+      onSaved();
     } catch (err) {
-      if (err instanceof VS.ApiError) {
-        setErrors(err.fields || {});
-        if (!err.fields) toast(err.message, 'error');
-      } else {
-        throw err;
-      }
+      if (err instanceof ApiError && err.fields) setErrors(err.fields);
+      else toast(err.message, 'error');
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -76,7 +83,7 @@ function AnnouncementForm({ editing, onClose }) {
         </div>
         <div className="modal-foot">
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn btn-primary">{editing ? 'Save changes' : 'Publish'}</button>
+          <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Saving...' : editing ? 'Save changes' : 'Publish'}</button>
         </div>
       </form>
     </Modal>
@@ -84,22 +91,21 @@ function AnnouncementForm({ editing, onClose }) {
 }
 
 export default function Announcements() {
-  useData();
-  const S = VS.getSession();
+  const { user } = useAuth();
   const toast = useToast();
-  const isAdmin = S.role === 'Admin';
+  const isAdmin = user.role === 'Admin';
   const [filter, setFilter] = useState('all');          // Admin only: all | active | expired
+  const [page, setPage] = useState(1);
   const [formState, setFormState] = useState(null);     // null | { editing: announcement | null }
+  // The server only returns active announcements to non-admins, whatever `status` is asked for
+  const state = useApi(() => api.get('/announcements' + qs({ status: filter, page, limit: 6 })), [filter, page]);
 
-  const all = VS.listAnnouncements();                   // non-admins only ever receive active ones
-  const list = all.filter((a) => filter === 'all' || (filter === 'active' ? !a.expired : a.expired));
-  const expiredCount = all.filter((a) => a.expired).length;
-
-  function onDelete(a) {
+  async function onDelete(a) {
     if (!window.confirm('Delete "' + a.title + '"? This cannot be undone.')) return;
     try {
-      VS.deleteAnnouncement(a.id);
+      await api.delete('/announcements/' + a.id);
       toast('Announcement deleted');
+      state.reload();
     } catch (err) {
       toast(err.message, 'error');
     }
@@ -118,26 +124,36 @@ export default function Announcements() {
         )}
       </div>
 
-      {isAdmin && (
-        <div className="chips">
-          {[['all', 'All (' + all.length + ')'], ['active', 'Active (' + (all.length - expiredCount) + ')'], ['expired', 'Expired (' + expiredCount + ')']].map(([k, label]) => (
-            <span key={k} className={'chip ' + (filter === k ? 'on' : '')} onClick={() => setFilter(k)}>{label}</span>
-          ))}
-        </div>
-      )}
+      <Async state={state}>
+        {(data) => (
+          <>
+            {isAdmin && data.counts && (
+              <div className="chips">
+                {[['all', 'All (' + data.counts.all + ')'], ['active', 'Active (' + data.counts.active + ')'], ['expired', 'Expired (' + data.counts.expired + ')']].map(([k, label]) => (
+                  <span key={k} className={'chip ' + (filter === k ? 'on' : '')} onClick={() => { setFilter(k); setPage(1); }}>{label}</span>
+                ))}
+              </div>
+            )}
 
-      {list.length ? (
-        <div className="ann-list">
-          {list.map((a) => (
-            <AnnouncementItem key={a.id} a={a} admin={isAdmin}
-              onEdit={(item) => setFormState({ editing: item })} onDelete={onDelete} />
-          ))}
-        </div>
-      ) : (
-        <div className="card empty">{isAdmin && filter !== 'all' ? 'Nothing in this view.' : 'No announcements right now.'}</div>
-      )}
+            {data.items.length ? (
+              <div className={'ann-list' + (state.loading ? ' is-loading' : '')}>
+                {data.items.map((a) => (
+                  <AnnouncementItem key={a.id} a={a} admin={isAdmin}
+                    onEdit={(item) => setFormState({ editing: item })} onDelete={onDelete} />
+                ))}
+              </div>
+            ) : (
+              <div className="card empty">{isAdmin && filter !== 'all' ? 'Nothing in this view.' : 'No announcements right now.'}</div>
+            )}
+            <Pagination page={data.page} pages={data.pages} total={data.total} onPage={setPage} />
+          </>
+        )}
+      </Async>
 
-      {formState && <AnnouncementForm editing={formState.editing} onClose={() => setFormState(null)} />}
+      {formState && (
+        <AnnouncementForm editing={formState.editing} onClose={() => setFormState(null)}
+          onSaved={() => { setFormState(null); state.reload(); }} />
+      )}
     </div>
   );
 }

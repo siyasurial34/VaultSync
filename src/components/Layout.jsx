@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import * as VS from '../lib/store.js';
+import { useAuth } from '../context/AuthContext.jsx';
 
 const NAV = [
   { to: '/dashboard', label: 'Dashboard', icon: '▦' },
@@ -13,7 +13,7 @@ const NAV = [
 ];
 
 export default function Layout({ children }) {
-  const S = VS.getSession();
+  const { user: S, logout } = useAuth();
   const { pathname } = useLocation();
   const item = NAV.find((n) => pathname.startsWith(n.to));
 
@@ -34,7 +34,7 @@ export default function Layout({ children }) {
         <div className="sidebar-foot">
           <div className="who">{S.name}</div>
           <div>{S.role} · {S.org}</div>
-          <button type="button" className="btn btn-light btn-sm" onClick={VS.logout}>Log out</button>
+          <button type="button" className="btn btn-light btn-sm" onClick={logout}>Log out</button>
         </div>
       </aside>
 

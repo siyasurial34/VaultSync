@@ -1,20 +1,22 @@
-import { useState } from 'react';
+import { useReducer, useState } from 'react';
 import { Link } from 'react-router-dom';
-import * as VS from '../lib/store.js';
-import { useData } from '../lib/hooks.js';
+import { api, downloadFile, qs } from '../api/client.js';
+import { useApi } from '../hooks/useApi.js';
+import { useAuth } from '../context/AuthContext.jsx';
 import { fmtDate, fmtDateTime, fmtSize, daysUntil, endOfDay, toDateInput } from '../lib/format.js';
-import { demoDownload } from '../lib/download.js';
 import Modal from '../components/Modal.jsx';
+import { Async, Pagination, Loading } from '../components/Async.jsx';
 import { StatusBadge } from '../components/Badges.jsx';
 import { useToast } from '../components/Toast.jsx';
 
 /* Requests page.
    User view : see requests assigned to me, submit ONE chosen document, withdraw if not yet approved.
    Staff view: create requests, review submissions (approve / reject with a reason).
-   Reviewers only ever see documents that were explicitly submitted to their request. */
+   Reviewers only ever see documents that were explicitly submitted to their request (the server enforces it). */
 
 const TYPE_LABEL = { pdf: 'PDF', docx: 'DOCX', image: 'Image' };
 const acceptText = (req) => req.accept.map((t) => TYPE_LABEL[t]).join(', ');
+const needsAction = (st) => ['Not submitted', 'Overdue', 'Rejected', 'Withdrawn'].indexOf(st) !== -1;
 
 function DeadlineBadge({ req }) {
   const n = daysUntil(req.deadline);
@@ -25,32 +27,27 @@ function DeadlineBadge({ req }) {
 }
 
 /* =====================  USER VIEW  ===================== */
-function SubmitModal({ reqId, onClose }) {
-  const S = VS.getSession();
+function SubmitModal({ req, onClose, onDone }) {
   const toast = useToast();
-  const req = VS.getRequests().find((r) => r.id === reqId);
-  const docs = VS.visibleDocs().filter((d) => req.accept.indexOf(d.type) !== -1);
-  const [docId, setDocId] = useState(docs.length ? docs[0].id : '');
+  const [busy, setBusy] = useState(false);
+  const [docId, setDocId] = useState('');
+  // My own documents (the server returns only mine); keep the ones of a type this request accepts
+  const mine = useApi(() => api.get('/documents' + qs({ limit: 50 })), []);
+  const docs = mine.data ? mine.data.items.filter((d) => req.accept.indexOf(d.type) !== -1) : [];
+  const chosen = docId || (docs.length ? docs[0].id : '');
 
-  function onSubmit(e) {
+  async function onSubmit(e) {
     e.preventDefault();
-    const d = VS.getDocs().find((x) => x.id === docId);
-    if (!d) return;
-    const subs = VS.getSubs();
-    let sub = subs.find((s) => s.requestId === req.id && s.userEmail === S.email);
-    if (!sub) {
-      sub = { id: VS.uid('s'), requestId: req.id, userEmail: S.email, userName: S.name, history: [] };
-      subs.push(sub);
+    if (!chosen) return;
+    setBusy(true);
+    try {
+      await api.post('/requests/' + req.id + '/submissions', { docId: chosen });
+      toast('Submitted for review');
+      onDone();
+    } catch (err) {
+      toast((err.fields && Object.values(err.fields)[0]) || err.message, 'error');
+      setBusy(false);
     }
-    Object.assign(sub, {
-      docId: d.id, docName: d.name, docVersion: d.currentVersion, docSize: d.size, docType: d.type,
-      submittedAt: Date.now(), status: 'Pending', remark: '', reviewedBy: null, reviewedAt: null
-    });
-    sub.history.push({ status: 'Pending', by: S.name, at: Date.now(), remark: '' });
-    VS.saveSubs(subs);
-    VS.addLog('Document Submitted', d.name + ' → ' + req.title, S.email, 'org');
-    toast('Submitted for review');
-    onClose();
   }
 
   return (
@@ -59,18 +56,18 @@ function SubmitModal({ reqId, onClose }) {
         <strong>{req.title}</strong>
         <div className="muted small">Accepts: {acceptText(req)} · Requested by {req.createdByName}</div>
       </div>
-      {docs.length ? (
+      {!mine.data ? <Loading /> : docs.length ? (
         <form onSubmit={onSubmit}>
           <div className="field">
             <label htmlFor="subDoc">Choose a document from your vault</label>
-            <select id="subDoc" value={docId} onChange={(e) => setDocId(e.target.value)}>
+            <select id="subDoc" value={chosen} onChange={(e) => setDocId(e.target.value)}>
               {docs.map((d) => <option key={d.id} value={d.id}>{d.name} (v{d.currentVersion}, {fmtSize(d.size)})</option>)}
             </select>
           </div>
           <div className="note" style={{ marginBottom: 0 }}>Only this file is shared with the requester. Your other documents stay private.</div>
           <div className="modal-foot">
             <button type="button" className="btn" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn-primary">Submit</button>
+            <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Submitting...' : 'Submit'}</button>
           </div>
         </form>
       ) : (
@@ -84,21 +81,20 @@ function SubmitModal({ reqId, onClose }) {
 }
 
 function UserView() {
-  const S = VS.getSession();
   const toast = useToast();
-  const [submitId, setSubmitId] = useState(null);
-  const reqs = VS.visibleRequests().sort((a, b) => a.deadline - b.deadline);
+  const [page, setPage] = useState(1);
+  const [submitReq, setSubmitReq] = useState(null);
+  const state = useApi(() => api.get('/requests' + qs({ page, limit: 8 })), [page]);
 
-  function withdraw(reqId) {
+  async function withdraw(sub) {
     if (!window.confirm('Withdraw this submission? The requester will no longer be able to see the document.')) return;
-    const req = VS.getRequests().find((r) => r.id === reqId);
-    const subs = VS.getSubs();
-    const sub = subs.find((s) => s.requestId === reqId && s.userEmail === S.email);
-    sub.status = 'Withdrawn';
-    sub.history.push({ status: 'Withdrawn', by: S.name, at: Date.now(), remark: '' });
-    VS.saveSubs(subs);
-    VS.addLog('Submission Withdrawn', sub.docName + ' (' + req.title + ')', S.email, 'org');
-    toast('Submission withdrawn');
+    try {
+      await api.post('/submissions/' + sub.id + '/withdraw');
+      toast('Submission withdrawn');
+      state.reload();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   }
 
   return (
@@ -107,244 +103,274 @@ function UserView() {
         🔒 Your vault stays private. For each request you choose <strong>one document</strong> to submit; only that file
         (that version) becomes visible to the requester, and you can withdraw it before it is approved.
       </div>
-      <div className="card">
-        <div className="table-wrap">
-          <table>
-            <thead><tr><th>Request</th><th>Requested by</th><th>Deadline</th><th>Accepts</th><th>My status</th><th>Action</th></tr></thead>
-            <tbody>
-              {reqs.map((r) => {
-                const sub = VS.submissionFor(r.id, S.email);
-                const st = VS.statusFor(r, S.email);
-                return (
-                  <tr key={r.id}>
-                    <td><div className="fname">{r.title}</div><div className="muted small">{r.description}</div></td>
-                    <td>{r.createdByName}</td>
-                    <td><DeadlineBadge req={r} /></td>
-                    <td>{acceptText(r)}</td>
-                    <td>
-                      <StatusBadge status={st} />
-                      {sub && sub.status === 'Pending' && <div className="muted small">Submitted: {sub.docName} (v{sub.docVersion})</div>}
-                      {sub && sub.status === 'Approved' && <div className="muted small">Approved by {sub.reviewedBy}</div>}
-                      {sub && sub.status === 'Rejected' && <div className="muted small">Reason: {sub.remark}</div>}
-                    </td>
-                    <td className="actions">
-                      {VS.needsAction(st) && <button type="button" className="btn btn-sm btn-primary" onClick={() => setSubmitId(r.id)}>{st === 'Rejected' ? 'Resubmit' : 'Submit'}</button>}
-                      {st === 'Pending' && <button type="button" className="btn btn-sm btn-danger" onClick={() => withdraw(r.id)}>Withdraw</button>}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {!reqs.length && <div className="empty">No requests have been assigned to you.</div>}
-      </div>
-      {submitId && <SubmitModal reqId={submitId} onClose={() => setSubmitId(null)} />}
+      <Async state={state}>
+        {(data) => (
+          <div className={'card' + (state.loading ? ' is-loading' : '')}>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Request</th><th>Requested by</th><th>Deadline</th><th>Accepts</th><th>My status</th><th>Action</th></tr></thead>
+                <tbody>
+                  {data.items.map((r) => {
+                    const sub = r.mySubmission;
+                    const st = r.status;
+                    return (
+                      <tr key={r.id}>
+                        <td><div className="fname">{r.title}</div><div className="muted small">{r.description}</div></td>
+                        <td>{r.createdByName}</td>
+                        <td><DeadlineBadge req={r} /></td>
+                        <td>{acceptText(r)}</td>
+                        <td>
+                          <StatusBadge status={st} />
+                          {sub && sub.status === 'Pending' && <div className="muted small">Submitted: {sub.docName} (v{sub.docVersion})</div>}
+                          {sub && sub.status === 'Approved' && <div className="muted small">Approved by {sub.reviewedBy}</div>}
+                          {sub && sub.status === 'Rejected' && <div className="muted small">Reason: {sub.remark}</div>}
+                        </td>
+                        <td className="actions">
+                          {needsAction(st) && <button type="button" className="btn btn-sm btn-primary" onClick={() => setSubmitReq(r)}>{st === 'Rejected' ? 'Resubmit' : 'Submit'}</button>}
+                          {st === 'Pending' && <button type="button" className="btn btn-sm btn-danger" onClick={() => withdraw(sub)}>Withdraw</button>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {!data.items.length && <div className="empty">No requests have been assigned to you.</div>}
+            <Pagination page={data.page} pages={data.pages} total={data.total} onPage={setPage} />
+          </div>
+        )}
+      </Async>
+      {submitReq && <SubmitModal req={submitReq} onClose={() => setSubmitReq(null)} onDone={() => { setSubmitReq(null); state.reload(); }} />}
     </>
   );
 }
 
 /* =====================  STAFF VIEW  ===================== */
-function CreateModal({ onClose }) {
-  const S = VS.getSession();
+
+/* useReducer: the create-request form has several related fields, so one reducer describes every way it can change */
+const emptyForm = () => ({
+  title: '', description: '', deadline: toDateInput(Date.now() + 7 * 86400000),
+  accept: { pdf: true, docx: true, image: true }, assignees: []
+});
+function formReducer(state, action) {
+  switch (action.type) {
+    case 'field': return { ...state, [action.name]: action.value };
+    case 'toggleType': return { ...state, accept: { ...state.accept, [action.name]: action.value } };
+    case 'toggleAssignee':
+      return { ...state, assignees: state.assignees.indexOf(action.id) === -1 ? state.assignees.concat(action.id) : state.assignees.filter((x) => x !== action.id) };
+    case 'setAssignees': return { ...state, assignees: action.ids };
+    default: return state;
+  }
+}
+
+function CreateModal({ onClose, onDone }) {
   const toast = useToast();
-  const members = VS.getUsers().filter((u) => u.org === S.org && u.role === 'User');
-  const [title, setTitle] = useState('');
-  const [desc, setDesc] = useState('');
-  const [deadline, setDeadline] = useState(toDateInput(Date.now() + 7 * 86400000));
-  const [accept, setAccept] = useState({ pdf: true, docx: true, image: true });
-  const [assignees, setAssignees] = useState([]);
+  const [form, dispatch] = useReducer(formReducer, undefined, emptyForm);
+  const [busy, setBusy] = useState(false);
+  const [errors, setErrors] = useState({});
+  const directory = useApi(() => api.get('/users/directory'), []);
+  const members = directory.data ? directory.data.items : [];
 
-  const toggleAssignee = (email) => setAssignees((a) => (a.indexOf(email) === -1 ? a.concat(email) : a.filter((x) => x !== email)));
-
-  function onSubmit(e) {
+  async function onSubmit(e) {
     e.preventDefault();
-    const types = Object.keys(accept).filter((k) => accept[k]);
-    if (title.trim().length < 3) { toast('Enter a title', 'error'); return; }
-    if (!deadline) { toast('Pick a deadline', 'error'); return; }
-    if (!types.length) { toast('Choose at least one file type', 'error'); return; }
-    if (!assignees.length) { toast('Select at least one person', 'error'); return; }
-    const reqs = VS.getRequests();
-    reqs.push({
-      id: VS.uid('r'), title: title.trim(), description: desc.trim() || 'Please submit the requested document.',
-      accept: types, deadline: endOfDay(deadline),
-      createdBy: S.email, createdByName: S.name, org: S.org, createdAt: Date.now(), assignees: assignees
-    });
-    VS.saveRequests(reqs);
-    VS.addLog('Request Created', title.trim() + ' (' + assignees.length + ' people)', S.email, 'org');
-    toast('Request created');
-    onClose();
+    const types = Object.keys(form.accept).filter((k) => form.accept[k]);
+    // Instant checks in the browser; the server validates again
+    const local = {};
+    if (form.title.trim().length < 3) local.title = 'Enter a title (at least 3 characters)';
+    if (!form.deadline) local.deadline = 'Pick a deadline';
+    if (!types.length) local.accept = 'Choose at least one file type';
+    if (!form.assignees.length) local.assignees = 'Select at least one person';
+    setErrors(local);
+    if (Object.keys(local).length) return;
+
+    setBusy(true);
+    try {
+      await api.post('/requests', {
+        title: form.title.trim(), description: form.description.trim(), deadline: endOfDay(form.deadline),
+        accept: types, assignees: form.assignees
+      });
+      toast('Request created');
+      onDone();
+    } catch (err) {
+      if (err.fields) setErrors(err.fields); else toast(err.message, 'error');
+      setBusy(false);
+    }
   }
 
+  const err = (k) => errors[k] && <div className="field-error">{errors[k]}</div>;
   return (
     <Modal title="New document request" onClose={onClose}>
-      <form onSubmit={onSubmit}>
+      <form onSubmit={onSubmit} noValidate>
         <div className="field"><label htmlFor="rqTitle">Title</label>
-          <input type="text" id="rqTitle" placeholder="e.g. Submit Fee Receipt 2026" value={title} onChange={(e) => setTitle(e.target.value)} /></div>
+          <input type="text" id="rqTitle" placeholder="e.g. Submit Fee Receipt 2026" value={form.title}
+            onChange={(e) => dispatch({ type: 'field', name: 'title', value: e.target.value })} />{err('title')}</div>
         <div className="field"><label htmlFor="rqDesc">What do you need?</label>
-          <input type="text" id="rqDesc" placeholder="Short instructions for the person submitting" value={desc} onChange={(e) => setDesc(e.target.value)} /></div>
+          <input type="text" id="rqDesc" placeholder="Short instructions for the person submitting" value={form.description}
+            onChange={(e) => dispatch({ type: 'field', name: 'description', value: e.target.value })} />{err('description')}</div>
         <div className="row">
           <div className="field"><label htmlFor="rqDeadline">Deadline</label>
-            <input type="date" id="rqDeadline" min={toDateInput(Date.now())} value={deadline} onChange={(e) => setDeadline(e.target.value)} /></div>
+            <input type="date" id="rqDeadline" min={toDateInput(Date.now())} value={form.deadline}
+              onChange={(e) => dispatch({ type: 'field', name: 'deadline', value: e.target.value })} />{err('deadline')}</div>
           <div className="field">
             <label>Accepted file types</label>
             {Object.keys(TYPE_LABEL).map((k) => (
               <label key={k} className="checkline" style={{ display: 'inline-flex', marginRight: 10 }}>
-                <input type="checkbox" checked={accept[k]} onChange={(e) => setAccept({ ...accept, [k]: e.target.checked })} /> {TYPE_LABEL[k]}
+                <input type="checkbox" checked={form.accept[k]} onChange={(e) => dispatch({ type: 'toggleType', name: k, value: e.target.checked })} /> {TYPE_LABEL[k]}
               </label>
             ))}
+            {err('accept')}
           </div>
         </div>
         <div className="field">
           <label>Assign to</label>
           <label className="checkline">
-            <input type="checkbox" checked={members.length > 0 && assignees.length === members.length}
-              onChange={(e) => setAssignees(e.target.checked ? members.map((u) => u.email) : [])} /> Select all
+            <input type="checkbox" checked={members.length > 0 && form.assignees.length === members.length}
+              onChange={(e) => dispatch({ type: 'setAssignees', ids: e.target.checked ? members.map((u) => u.id) : [] })} /> Select all
           </label>
           <div className="assignee-list">
-            {members.length ? members.map((u) => (
-              <label key={u.email} className="checkline" style={{ display: 'flex' }}>
-                <input type="checkbox" checked={assignees.indexOf(u.email) !== -1} onChange={() => toggleAssignee(u.email)} />
+            {!directory.data ? <div className="muted">Loading people...</div> : members.length ? members.map((u) => (
+              <label key={u.id} className="checkline" style={{ display: 'flex' }}>
+                <input type="checkbox" checked={form.assignees.indexOf(u.id) !== -1} onChange={() => dispatch({ type: 'toggleAssignee', id: u.id })} />
                 {u.name} <span className="muted small">{u.email}</span>
               </label>
             )) : <div className="muted">No members to assign yet.</div>}
           </div>
+          {err('assignees')}
         </div>
         <div className="modal-foot">
           <button type="button" className="btn" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn btn-primary">Create request</button>
+          <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Creating...' : 'Create request'}</button>
         </div>
       </form>
     </Modal>
   );
 }
 
-function ReviewModal({ reqId, onClose }) {
-  useData();
-  const S = VS.getSession();
+function ReviewModal({ reqId, onClose, onChanged }) {
   const toast = useToast();
-  const req = VS.getRequests().find((r) => r.id === reqId);
-  const review = req.createdBy === S.email;     // even Admin cannot open files submitted to someone else's request
+  const state = useApi(() => api.get('/requests/' + reqId), [reqId]);
 
-  function act(kind, email) {
-    const subs = VS.getSubs();
-    const sub = subs.find((s) => s.requestId === req.id && s.userEmail === email);
-    if (!review || !sub) return;
-    if (kind === 'download') {
-      demoDownload(sub.docName, 'Submitted by: ' + sub.userName + ' for "' + req.title + '"');
-      VS.addLog('Reviewer Download', sub.docName, S.email, 'org', email);
-      toast('Download started (demo file). This access is recorded.');
-    } else if (kind === 'approve') {
-      sub.status = 'Approved'; sub.remark = 'Verified'; sub.reviewedBy = S.name; sub.reviewedAt = Date.now();
-      sub.history.push({ status: 'Approved', by: S.name, at: Date.now(), remark: 'Verified' });
-      VS.saveSubs(subs);
-      VS.addLog('Submission Approved', sub.docName + ' (' + sub.userName + ')', S.email, 'org', email);
-      toast('Approved');
-    } else if (kind === 'reject') {
-      const reason = (window.prompt('Reason for rejection (the person will see this):') || '').trim();
-      if (!reason) { toast('A reason is required to reject', 'error'); return; }
-      sub.status = 'Rejected'; sub.remark = reason; sub.reviewedBy = S.name; sub.reviewedAt = Date.now();
-      sub.history.push({ status: 'Rejected', by: S.name, at: Date.now(), remark: reason });
-      VS.saveSubs(subs);
-      VS.addLog('Submission Rejected', sub.docName + ' (' + sub.userName + '): ' + reason, S.email, 'org', email);
-      toast('Rejected with reason');
+  async function act(kind, sub) {
+    try {
+      if (kind === 'download') {
+        await downloadFile('/submissions/' + sub.id + '/download');
+        toast('Download started. This access is recorded.');
+        return;
+      }
+      if (kind === 'approve') {
+        await api.post('/submissions/' + sub.id + '/review', { decision: 'approve' });
+        toast('Approved');
+      } else {
+        const reason = (window.prompt('Reason for rejection (the person will see this):') || '').trim();
+        if (!reason) { toast('A reason is required to reject', 'error'); return; }
+        await api.post('/submissions/' + sub.id + '/review', { decision: 'reject', remark: reason });
+        toast('Rejected with reason');
+      }
+      state.reload();
+      onChanged();
+    } catch (err) {
+      toast(err.message, 'error');
     }
   }
 
   return (
-    <Modal title={req.title} onClose={onClose} wide>
-      <div className="muted" style={{ marginBottom: 12 }}>
-        {review
-          ? 'Approve or reject each submission. Every view and download is recorded and visible to the document owner.'
-          : 'Progress only. Submitted documents are visible just to the person who created this request.'}
-      </div>
-      <div className="table-wrap">
-        <table>
-          <thead><tr><th>Person</th><th>Status</th><th>Submitted document</th><th>Actions</th></tr></thead>
-          <tbody>
-            {req.assignees.map((email) => {
-              const sub = VS.submissionFor(req.id, email);
-              const st = VS.statusFor(req, email);
-              const showDoc = sub && (sub.status === 'Pending' || sub.status === 'Approved') && review;
-              return (
-                <tr key={email}>
-                  <td><strong>{VS.nameOf(email)}</strong></td>
-                  <td><StatusBadge status={st} /></td>
-                  <td>
-                    {showDoc ? (
-                      <>
-                        <div className="fname">{sub.docName}</div>
-                        <div className="muted small">v{sub.docVersion} · {fmtSize(sub.docSize)} · {fmtDateTime(sub.submittedAt)}</div>
-                      </>
-                    ) : (sub && sub.remark ? <span className="muted small">{sub.remark}</span> : <span className="muted">-</span>)}
-                  </td>
-                  <td className="actions">
-                    {showDoc && <button type="button" className="btn btn-sm" onClick={() => act('download', email)}>Download</button>}
-                    {showDoc && sub.status === 'Pending' && <button type="button" className="btn btn-sm btn-primary" onClick={() => act('approve', email)}>Approve</button>}
-                    {showDoc && sub.status === 'Pending' && <button type="button" className="btn btn-sm btn-danger" onClick={() => act('reject', email)}>Reject</button>}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+    <Modal title={state.data ? state.data.request.title : 'Request'} onClose={onClose} wide>
+      <Async state={state}>
+        {({ canReview, people }) => (
+          <>
+            <div className="muted" style={{ marginBottom: 12 }}>
+              {canReview
+                ? 'Approve or reject each submission. Every view and download is recorded and visible to the document owner.'
+                : 'Progress only. Submitted documents are visible just to the person who created this request.'}
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Person</th><th>Status</th><th>Submitted document</th><th>Actions</th></tr></thead>
+                <tbody>
+                  {people.map((p) => {
+                    const sub = p.submission;
+                    const showDoc = Boolean(sub && sub.id);       // the server only sends the document details to the reviewer
+                    return (
+                      <tr key={p.id}>
+                        <td><strong>{p.name}</strong></td>
+                        <td><StatusBadge status={p.status} /></td>
+                        <td>
+                          {showDoc ? (
+                            <>
+                              <div className="fname">{sub.docName}</div>
+                              <div className="muted small">v{sub.docVersion} · {fmtSize(sub.docSize)} · {fmtDateTime(sub.submittedAt)}</div>
+                            </>
+                          ) : (sub && sub.remark ? <span className="muted small">{sub.remark}</span> : <span className="muted">-</span>)}
+                        </td>
+                        <td className="actions">
+                          {showDoc && <button type="button" className="btn btn-sm" onClick={() => act('download', sub)}>Download</button>}
+                          {showDoc && sub.status === 'Pending' && <button type="button" className="btn btn-sm btn-primary" onClick={() => act('approve', sub)}>Approve</button>}
+                          {showDoc && sub.status === 'Pending' && <button type="button" className="btn btn-sm btn-danger" onClick={() => act('reject', sub)}>Reject</button>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
+        )}
+      </Async>
     </Modal>
   );
 }
 
 function StaffView() {
-  const S = VS.getSession();
+  const { user } = useAuth();
   const [createOpen, setCreateOpen] = useState(false);
   const [reviewId, setReviewId] = useState(null);
-  const reqs = VS.visibleRequests().sort((a, b) => b.createdAt - a.createdAt);
-  const allSubs = VS.getSubs();
+  const [page, setPage] = useState(1);
+  const state = useApi(() => api.get('/requests' + qs({ page, limit: 8 })), [page]);
 
   return (
     <>
       <div className="toolbar">
         <div className="grow muted">
-          {S.role === 'Admin'
+          {user.role === 'Admin'
             ? 'You can see progress on every request. You can open submitted documents only for requests you created.'
             : 'Requests you created. You only see documents people choose to submit to them.'}
         </div>
         <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>+ New request</button>
       </div>
-      <div className="card">
-        <div className="table-wrap">
-          <table>
-            <thead><tr><th>Request</th><th>Created by</th><th>Deadline</th><th>Assigned</th><th>Awaiting review</th><th>Approved</th><th>Not submitted</th><th></th></tr></thead>
-            <tbody>
-              {reqs.map((r) => {
-                const subs = allSubs.filter((s) => s.requestId === r.id);
-                const pending = subs.filter((s) => s.status === 'Pending').length;
-                const approved = subs.filter((s) => s.status === 'Approved').length;
-                return (
-                  <tr key={r.id}>
-                    <td><div className="fname">{r.title}</div><div className="muted small">Accepts: {acceptText(r)}</div></td>
-                    <td>{r.createdByName}</td>
-                    <td><DeadlineBadge req={r} /></td>
-                    <td>{r.assignees.length}</td>
-                    <td>{pending ? <span className="badge b-warn">{pending}</span> : '0'}</td>
-                    <td>{approved}</td>
-                    <td>{r.assignees.length - pending - approved}</td>
-                    <td className="actions"><button type="button" className="btn btn-sm" onClick={() => setReviewId(r.id)}>{r.createdBy === S.email ? 'Review' : 'View progress'}</button></td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {!reqs.length && <div className="empty">No requests yet. Create one to start collecting documents.</div>}
-      </div>
-      {createOpen && <CreateModal onClose={() => setCreateOpen(false)} />}
-      {reviewId && <ReviewModal reqId={reviewId} onClose={() => setReviewId(null)} />}
+      <Async state={state}>
+        {(data) => (
+          <div className={'card' + (state.loading ? ' is-loading' : '')}>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>Request</th><th>Created by</th><th>Deadline</th><th>Assigned</th><th>Awaiting review</th><th>Approved</th><th>Not submitted</th><th></th></tr></thead>
+                <tbody>
+                  {data.items.map((r) => (
+                    <tr key={r.id}>
+                      <td><div className="fname">{r.title}</div><div className="muted small">Accepts: {acceptText(r)}</div></td>
+                      <td>{r.createdByName}</td>
+                      <td><DeadlineBadge req={r} /></td>
+                      <td>{r.assigned}</td>
+                      <td>{r.pending ? <span className="badge b-warn">{r.pending}</span> : '0'}</td>
+                      <td>{r.approved}</td>
+                      <td>{r.notSubmitted}</td>
+                      <td className="actions"><button type="button" className="btn btn-sm" onClick={() => setReviewId(r.id)}>{r.canReview ? 'Review' : 'View progress'}</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {!data.items.length && <div className="empty">No requests yet. Create one to start collecting documents.</div>}
+            <Pagination page={data.page} pages={data.pages} total={data.total} onPage={setPage} />
+          </div>
+        )}
+      </Async>
+      {createOpen && <CreateModal onClose={() => setCreateOpen(false)} onDone={() => { setCreateOpen(false); state.reload(); }} />}
+      {reviewId && <ReviewModal reqId={reviewId} onClose={() => setReviewId(null)} onChanged={state.reload} />}
     </>
   );
 }
 
 export default function Requests() {
-  useData();
-  const S = VS.getSession();
-  return S.role === 'User' ? <UserView /> : <StaffView />;
+  const { user } = useAuth();
+  return user.role === 'User' ? <UserView /> : <StaffView />;
 }
